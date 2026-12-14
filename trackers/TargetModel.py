@@ -104,6 +104,9 @@ class TargetModel:
     def __init__(self):
         self._orb = cv2.ORB_create(nfeatures=1500, fastThreshold=10)
         self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        # ORB with a mask still searches the whole image: crop to the mask's box + 112 px (ORB's
+        # 31 px border at its coarsest level, 1.2^7 = 3.6x)
+        self._crop_margin = 112
         self.reset()
 
     def reset(self):
@@ -114,13 +117,29 @@ class TargetModel:
     def active(self):
         return bool(self.views)
 
+    def _detect(self, gray, mask):
+        """ORB keypoint positions [N,2] (full-image pixels) and descriptors inside `mask`."""
+        x0 = y0 = 0
+        if mask is not None:
+            pts = cv2.findNonZero(mask)
+            if pts is None:
+                return np.zeros((0, 2), np.float32), None
+            x, y, w, h = cv2.boundingRect(pts)
+            m = self._crop_margin
+            x0, y0 = max(x - m, 0), max(y - m, 0)
+            x1, y1 = min(x + w + m, gray.shape[1]), min(y + h + m, gray.shape[0])
+            gray, mask = gray[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+        kps, desc = self._orb.detectAndCompute(gray, mask)
+        xy = np.float32([k.pt for k in kps]).reshape(-1, 2) + np.float32([x0, y0])
+        return xy, desc
+
     def add_view(self, frame, point, direction, width, region):
         """Store the ORB keypoints inside `region` (uint8 mask) with the point. False if too few."""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        kps, desc = self._orb.detectAndCompute(gray, region)
-        if desc is None or len(kps) < 2 * MIN_INLIERS:
+        xy, desc = self._detect(gray, region)
+        if desc is None or len(xy) < 2 * MIN_INLIERS:
             return False
-        self.views.append(dict(xy=np.float32([k.pt for k in kps]), desc=desc,
+        self.views.append(dict(xy=xy, desc=desc,
                                point=np.asarray(point, dtype=np.float32),
                                direction=np.asarray(direction, dtype=np.float64), width=float(width)))
         if len(self.views) > MAX_VIEWS:
@@ -134,10 +153,9 @@ class TargetModel:
         if not self.views:
             return None
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        kps, desc = self._orb.detectAndCompute(gray, search)
-        if desc is None or len(kps) < MIN_INLIERS:
+        xy, desc = self._detect(gray, search)
+        if desc is None or len(xy) < MIN_INLIERS:
             return None
-        xy = np.float32([k.pt for k in kps])
         fits = []
         for i, v in enumerate(self.views):
             good = [p[0] for p in self._matcher.knnMatch(v["desc"], desc, k=2)
